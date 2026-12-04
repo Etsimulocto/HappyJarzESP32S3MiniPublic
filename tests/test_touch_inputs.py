@@ -138,5 +138,135 @@ int main(){
             subprocess.run([str(binary)], check=True)
 
 
+    def test_birthday_countdown_crosses_leap_year_boundary(self):
+        source = (ROOT / "firmware/HappyJarzMini/HappyJarzMini.ino").read_text()
+        countdown = source[source.index("static int hjBirthdayCountdownDays"):source.index("static void printWifiStatus")]
+        stub = r'''
+#include <cassert>
+#include <ctime>
+#include <string>
+struct String : std::string {
+  using std::string::string;
+  String(const std::string &s):std::string(s){}
+  String substring(int start,int end) const {return substr(start,end-start);}
+  int toInt() const {return std::stoi(*this);}
+};
+static String ownerBirthday="03-10";
+static int year=2027;
+bool hjValidBirthday(const String &){return true;}
+bool clockSynced(){return true;}
+bool getLocalTime(tm *local,int){
+  *local={};
+  local->tm_year=year-1900;
+  local->tm_mon=11;
+  local->tm_mday=31;
+  local->tm_hour=12;
+  local->tm_isdst=-1;
+  return mktime(local)>=0;
+}
+'''
+        checks = r'''
+int main(){
+  assert(hjBirthdayCountdownDays()==70);
+  year=2028;
+  assert(hjBirthdayCountdownDays()==69);
+  ownerBirthday="02-29";
+  assert(hjBirthdayCountdownDays()==60);
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            cpp = Path(temp) / "birthday.cpp"
+            binary = Path(temp) / "birthday"
+            cpp.write_text(stub + countdown + checks)
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", str(cpp), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_start_quick_info_cycles_and_resumes_saver_after_inactivity(self):
+        source = (ROOT / "firmware/HappyJarzMini/HappyJarzMini.ino").read_text()
+        state = source[source.index("enum class HjQuickInfoPage"):source.index("static constexpr unsigned long HJ_SCREENSAVER_IDLE_MS")]
+        handler = source[source.index("static bool hjServiceQuickInfo"):source.index("static void hjServiceShoulderBrightness")]
+        routing = source[source.index("static void serviceInputs()"):source.index("// USB serial protocol")]
+        self.assertLess(routing.index("hjEmitExtraInputEvents(q)"), routing.index("hjServiceQuickInfo(q)"))
+        self.assertIn("if (!hjArcadeActive() && uiScreen != UI_BLOOMPETZ && uiScreen != UI_DND && hjServiceQuickInfo(q))", routing)
+        self.assertLess(routing.index("hjServiceQuickInfo(q)"), routing.index("hjArcadeEnter()"))
+        self.assertLess(routing.index('uiScreen==UI_DND'), routing.index("hjServiceQuickInfo(q)"))
+        stub = r'''
+#include <cassert>
+#include <cstdint>
+enum { IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_A, IN_B, IN_L, IN_R, IN_START, INPUT_COUNT };
+static bool latched[INPUT_COUNT]={};
+static bool hjSleepActive=false, hjStartupCountdownActive=false, oledDirty=false;
+static bool hjScreensaverActive=true, timerEnabled=false;
+static int saverEntries=0, saved=0;
+static uint32_t nowMs=0, timerMinutes=10, timerStartedMs=0;
+uint32_t millis(){return nowMs;}
+template<class T> T constrain(T value,T min,T max){return value<min?min:value>max?max:value;}
+void hjScreensaverEnter(){hjScreensaverActive=true; ++saverEntries;}
+void hjScreensaverTouch(){}
+void persistSettings(){++saved;}
+'''
+        checks = r'''
+using Page = HjQuickInfoPage;
+bool input(int key=-1){
+  bool q[INPUT_COUNT]={};
+  if(key>=0)q[key]=true;
+  const bool consumed=hjServiceQuickInfo(q);
+  for(int i=0;i<INPUT_COUNT;++i)latched[i]=q[i];
+  return consumed;
+}
+void tap(int key){input();assert(input(key));}
+int main(){
+  assert(input(IN_START));
+  assert(hjQuickInfoPage==Page::Clock && oledDirty);
+  nowMs=9000; input(IN_START);
+  assert(hjQuickInfoPage==Page::Clock && hjQuickInfoLastTapMs==0);
+  tap(IN_START);
+  assert(hjQuickInfoPage==Page::Birthday);
+  tap(IN_START);
+  assert(hjQuickInfoPage==Page::Timer && hjQuickInfoTimerMinutes==10);
+  tap(IN_RIGHT); tap(IN_UP);
+  assert(hjQuickInfoTimerMinutes==16 && timerMinutes==10 && !timerEnabled);
+  tap(IN_A);
+  assert(timerMinutes==16 && timerEnabled && timerStartedMs==9000 && saved==1);
+  nowMs=9500; tap(IN_LEFT); tap(IN_A);
+  assert(timerMinutes==11 && timerEnabled && timerStartedMs==9500 && saved==2);
+  tap(IN_A);
+  assert(!timerEnabled && timerMinutes==11 && saved==2);
+  tap(IN_A);
+  assert(timerEnabled && timerMinutes==11 && saved==2);
+  tap(IN_START);
+  assert(hjQuickInfoPage==Page::Power);
+  tap(IN_START);
+  assert(hjQuickInfoPage==Page::Clock);
+  nowMs=19499; input();
+  assert(hjQuickInfoPage==Page::Clock);
+  nowMs=19500; assert(input(IN_RIGHT));
+  assert(hjQuickInfoPage==Page::Hidden && hjScreensaverActive && saverEntries==0);
+  assert(!input(IN_RIGHT) && latched[IN_RIGHT]);
+  input();
+  hjScreensaverActive=false;
+  nowMs=UINT32_MAX-4999; input(IN_START);
+  nowMs=4999; input();
+  assert(hjQuickInfoPage==Page::Clock && !hjScreensaverActive);
+  nowMs=5000; assert(input(IN_START));
+  assert(hjQuickInfoPage==Page::Clock && hjScreensaverActive && saverEntries==1);
+  tap(IN_B);
+  assert(hjQuickInfoPage==Page::Hidden && hjScreensaverActive);
+  tap(IN_START); tap(IN_START); tap(IN_START);
+  nowMs=14999; tap(IN_DOWN);
+  nowMs=15000; input();
+  assert(hjQuickInfoPage==Page::Timer && hjQuickInfoTimerMinutes==10);
+  nowMs=24999; assert(input(IN_A));
+  assert(hjQuickInfoPage==Page::Hidden && timerMinutes==11 && saved==2);
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            cpp = Path(temp) / "quick_info.cpp"
+            binary = Path(temp) / "quick_info"
+            cpp.write_text(stub + state + handler + checks)
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", str(cpp), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

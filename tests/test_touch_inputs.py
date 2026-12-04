@@ -138,5 +138,67 @@ int main(){
             subprocess.run([str(binary)], check=True)
 
 
+    def test_start_quick_info_cycles_and_resumes_saver_after_inactivity(self):
+        source = (ROOT / "firmware/HappyJarzMini/HappyJarzMini.ino").read_text()
+        state = source[source.index("enum class HjQuickInfoPage"):source.index("static constexpr unsigned long HJ_SCREENSAVER_IDLE_MS")]
+        handler = source[source.index("static void hjServiceQuickInfo"):source.index("static void hjServiceShoulderBrightness")]
+        routing = source[source.index("static void serviceInputs()"):source.index("// USB serial protocol")]
+        self.assertLess(routing.index("hjEmitExtraInputEvents(q)"), routing.index("hjServiceQuickInfo(q)"))
+        self.assertLess(routing.index("if (hjArcadeActive())"), routing.index("hjServiceQuickInfo(q)"))
+        stub = r'''
+#include <cassert>
+#include <cstdint>
+enum { IN_B=5, IN_START=8, INPUT_COUNT=9 };
+static bool latched[INPUT_COUNT]={};
+static bool hjSleepActive=false, hjStartupCountdownActive=false, oledDirty=false;
+static bool hjScreensaverActive=true;
+static int saverEntries=0;
+static uint32_t nowMs=0;
+uint32_t millis(){return nowMs;}
+void hjScreensaverEnter(){hjScreensaverActive=true; ++saverEntries;}
+'''
+        checks = r'''
+using Page = HjQuickInfoPage;
+void input(bool start=false, bool back=false){
+  bool q[INPUT_COUNT]={};
+  q[IN_START]=start;
+  q[IN_B]=back;
+  hjServiceQuickInfo(q);
+  latched[IN_START]=start;
+  latched[IN_B]=back;
+}
+int main(){
+  input(true);
+  assert(hjQuickInfoPage==Page::Clock && oledDirty);
+  nowMs=9000; input(true);
+  assert(hjQuickInfoPage==Page::Clock && hjQuickInfoLastTapMs==0);
+  input(); input(true);
+  assert(hjQuickInfoPage==Page::Timer);
+  input(); input(true);
+  assert(hjQuickInfoPage==Page::Power);
+  input(); input(true);
+  assert(hjQuickInfoPage==Page::Clock);
+  nowMs=18999; input();
+  assert(hjQuickInfoPage==Page::Clock);
+  nowMs=19000; input();
+  assert(hjQuickInfoPage==Page::Hidden && hjScreensaverActive && saverEntries==0);
+  hjScreensaverActive=false;
+  nowMs=UINT32_MAX-4999; input(true);
+  nowMs=4999; input();
+  assert(hjQuickInfoPage==Page::Clock && !hjScreensaverActive);
+  nowMs=5000; input();
+  assert(hjQuickInfoPage==Page::Hidden && hjScreensaverActive && saverEntries==1);
+  input(true); input(false,true);
+  assert(hjQuickInfoPage==Page::Hidden);
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            cpp = Path(temp) / "quick_info.cpp"
+            binary = Path(temp) / "quick_info"
+            cpp.write_text(stub + state + handler + checks)
+            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", str(cpp), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

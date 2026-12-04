@@ -15,7 +15,7 @@
 //   GPIO2  = B / BACK / ESC; hold B = HOME event
 //   GPIO11 = L shoulder
 //   GPIO12 = R shoulder
-//   GPIO13 = START (independent event; no menu/game alias)
+//   GPIO13 = START (quick info on the OLED; independent host event)
 //
 // OLED:
 //   128x64 I2C SSD1306, address 0x3C, SDA GPIO8, SCL GPIO6.
@@ -1876,6 +1876,12 @@ static void uiClockBack() {
   }
 }
 
+enum class HjQuickInfoPage : uint8_t { Hidden, Clock, Timer, Power };
+
+static constexpr uint32_t HJ_QUICK_INFO_TIMEOUT_MS = 10000;
+static HjQuickInfoPage hjQuickInfoPage = HjQuickInfoPage::Hidden;
+static uint32_t hjQuickInfoLastTapMs = 0;
+
 static constexpr unsigned long HJ_SCREENSAVER_IDLE_MS = 30000UL;
 static unsigned long hjLastInteractionMs = 0;
 static bool hjScreensaverActive = false;
@@ -2918,6 +2924,7 @@ static void hjScreensaverEnter() {
 }
 
 static void hjScreensaverExit() {
+  hjQuickInfoPage = HjQuickInfoPage::Hidden;
   hjScreensaverActive = false;
   hjScreensaverTouch();
   oledDirty = true;
@@ -3691,6 +3698,23 @@ static void oledRenderPower() {
 }
 
 
+static void oledRenderQuickInfo() {
+  switch (hjQuickInfoPage) {
+    case HjQuickInfoPage::Clock:
+      oledRenderSaverBigClock();
+      break;
+    case HjQuickInfoPage::Timer:
+      oledCentered(34, timerText());
+      oledCentered(59, "START NEXT");
+      break;
+    case HjQuickInfoPage::Power:
+      oledRenderPower();
+      break;
+    case HjQuickInfoPage::Hidden:
+      break;
+  }
+}
+
 static constexpr uint8_t INFO_PAGE_COUNT = 13;
 
 static void oledRenderInfo() {
@@ -3812,7 +3836,7 @@ static void serviceOled() {
   if (hjAccessoryPaused) return;
   if (!oledReady || !oled) return;
   unsigned long now = millis();
-  serviceScreensaverClock();
+  if (hjQuickInfoPage == HjQuickInfoPage::Hidden) serviceScreensaverClock();
   if (hjStartupCountdownActive &&
       (long)(millis() - hjStartupCountdownUntilMs) >= 0) {
     hjStartupCountdownActive = false;
@@ -3821,13 +3845,16 @@ static void serviceOled() {
 
   unsigned long cadence = hjScreensaverActive && hjScreensaverMode == 8 ? 500UL :
                            (hjScreensaverActive || (hjStartupCountdownActive && hjStartupCountdownDays == 0)) ? 45UL : 250UL;
+  if (hjQuickInfoPage != HjQuickInfoPage::Hidden) cadence = 250UL;
   if (!oledDirty && now - oledLastDrawMs < cadence) return;
   oledLastDrawMs = now;
   oledDirty = false;
   oled->clearBuffer();
   oled->setFont(u8g2_font_6x12_tr);
 
-  if (hjStartupCountdownActive) {
+  if (hjQuickInfoPage != HjQuickInfoPage::Hidden) {
+    oledRenderQuickInfo();
+  } else if (hjStartupCountdownActive) {
     oledRenderBirthdayCountdown(hjStartupCountdownDays);
   } else if (hjScreensaverActive) {
     oledRenderScreensaver();
@@ -3909,6 +3936,41 @@ static void hjServiceSleep() {
   if (now - hjSleepLastActivityMs >= HJ_SLEEP_IDLE_MS) {
     hjEnterSleep();
   }
+}
+
+static void hjServiceQuickInfo(const bool *q) {
+  const uint32_t now = millis();
+  if (hjQuickInfoPage != HjQuickInfoPage::Hidden &&
+      now - hjQuickInfoLastTapMs >= HJ_QUICK_INFO_TIMEOUT_MS) {
+    hjQuickInfoPage = HjQuickInfoPage::Hidden;
+    if (!hjScreensaverActive) hjScreensaverEnter();
+    oledDirty = true;
+  }
+
+  if (q[IN_B] && !latched[IN_B]) {
+    if (hjQuickInfoPage != HjQuickInfoPage::Hidden) {
+      hjQuickInfoPage = HjQuickInfoPage::Hidden;
+      oledDirty = true;
+    }
+    return;
+  }
+
+  if (!q[IN_START] || latched[IN_START] || hjSleepActive) return;
+  switch (hjQuickInfoPage) {
+    case HjQuickInfoPage::Hidden:
+    case HjQuickInfoPage::Power:
+      hjQuickInfoPage = HjQuickInfoPage::Clock;
+      break;
+    case HjQuickInfoPage::Clock:
+      hjQuickInfoPage = HjQuickInfoPage::Timer;
+      break;
+    case HjQuickInfoPage::Timer:
+      hjQuickInfoPage = HjQuickInfoPage::Power;
+      break;
+  }
+  hjQuickInfoLastTapMs = now;
+  hjStartupCountdownActive = false;
+  oledDirty = true;
 }
 
 // Shoulder keys use the same qualified press edges as A/B, in every mode.
@@ -4008,7 +4070,9 @@ static void serviceInputs() {
   }
 
 
-  if (inputMode == "JAR" && uiScreen == UI_INFO) {
+  hjServiceQuickInfo(q);
+
+  if (inputMode == "JAR" && !hjScreensaverActive && uiScreen == UI_INFO) {
     bool next = (q[IN_RIGHT] && !latched[IN_RIGHT]) ||
                 (q[IN_DOWN] && !latched[IN_DOWN]) ||
                 (q[IN_A] && !latched[IN_A]);

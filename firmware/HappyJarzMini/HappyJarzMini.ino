@@ -1,4 +1,4 @@
-// HAPPY JARZ ESP32-S3 SuperMini firmware v0.18.18
+// HAPPY JARZ ESP32-S3 SuperMini firmware v0.18.19
 // SIMPLE profile: nine capacitive inputs, 128x64 OLED, four APA106 lamps,
 // local games/screensavers, and the HAPPY JARZ USB control protocol.
 //
@@ -37,7 +37,7 @@
 #include "happyjarz_led_types.h"
 
 static const char *HJ_HW_VERSION = "V1";
-static const char *HJ_FW_VERSION = "0.18.18";
+static const char *HJ_FW_VERSION = "0.18.19";
 
 static String hjChipId() {
   char id[13];
@@ -1381,7 +1381,13 @@ static int hjBirthdayCountdownDays() {
   if (days < 0) {
     int year = local.tm_year + 1900;
     bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    days += leap ? 366 : 365;
+    // Rebuild the date because mktime may have normalized February 29.
+    target.tm_year = local.tm_year + 1;
+    target.tm_mon = month - 1;
+    target.tm_mday = day;
+    target.tm_isdst = -1;
+    if (mktime(&target) < 0) return -1;
+    days = (leap ? 366 : 365) - local.tm_yday + target.tm_yday;
   }
   return days;
 }
@@ -1889,11 +1895,12 @@ static void uiClockBack() {
   }
 }
 
-enum class HjQuickInfoPage : uint8_t { Hidden, Clock, Timer, Power };
+enum class HjQuickInfoPage : uint8_t { Hidden, Clock, Birthday, Timer, Power };
 
 static constexpr uint32_t HJ_QUICK_INFO_TIMEOUT_MS = 10000;
 static HjQuickInfoPage hjQuickInfoPage = HjQuickInfoPage::Hidden;
 static uint32_t hjQuickInfoLastTapMs = 0;
+static uint32_t hjQuickInfoTimerMinutes = 0;
 
 static constexpr unsigned long HJ_SCREENSAVER_IDLE_MS = 30000UL;
 static unsigned long hjLastInteractionMs = 0;
@@ -3716,9 +3723,25 @@ static void oledRenderQuickInfo() {
     case HjQuickInfoPage::Clock:
       oledRenderSaverBigClock();
       break;
+    case HjQuickInfoPage::Birthday: {
+      const int days = hjBirthdayCountdownDays();
+      if (days >= 0) {
+        oledRenderBirthdayCountdown(days);
+      } else {
+        oledCentered(13, "BIRTHDAY COUNTDOWN");
+        oledCentered(38, hjValidBirthday(ownerBirthday) ? "SET CLOCK FIRST" : "SET DATE IN PROFILE");
+      }
+      break;
+    }
     case HjQuickInfoPage::Timer:
-      oledCentered(34, timerText());
-      oledCentered(59, "START NEXT");
+      oledCentered(12, timerText());
+      oledCentered(29, String("SET ") + hjQuickInfoTimerMinutes + " MIN");
+      oledCentered(45, "UP/DN 1   LT/RT 5");
+      if (timerEnabled && hjQuickInfoTimerMinutes == timerMinutes) {
+        oledCentered(61, "A STOP   B BACK");
+      } else {
+        oledCentered(61, timerEnabled ? "A APPLY   B BACK" : "A START   B BACK");
+      }
       break;
     case HjQuickInfoPage::Power:
       oledRenderPower();
@@ -3963,39 +3986,75 @@ static void hjServiceSleep() {
   }
 }
 
-static void hjServiceQuickInfo(const bool *q) {
+static bool hjServiceQuickInfo(const bool *q) {
+  if (hjSleepActive) return false;
+
   const uint32_t now = millis();
-  if (hjQuickInfoPage != HjQuickInfoPage::Hidden &&
-      now - hjQuickInfoLastTapMs >= HJ_QUICK_INFO_TIMEOUT_MS) {
+  const bool startPressed = q[IN_START] && !latched[IN_START];
+  const bool wasVisible = hjQuickInfoPage != HjQuickInfoPage::Hidden;
+  if (wasVisible && now - hjQuickInfoLastTapMs >= HJ_QUICK_INFO_TIMEOUT_MS) {
     hjQuickInfoPage = HjQuickInfoPage::Hidden;
     if (!hjScreensaverActive) hjScreensaverEnter();
     oledDirty = true;
+    // A press in the same scan as expiry belongs to the closing overlay.
+    if (!startPressed) return true;
   }
+
+  if (startPressed) {
+    switch (hjQuickInfoPage) {
+      case HjQuickInfoPage::Hidden:
+      case HjQuickInfoPage::Power:
+        hjQuickInfoPage = HjQuickInfoPage::Clock;
+        break;
+      case HjQuickInfoPage::Clock:
+        hjQuickInfoPage = HjQuickInfoPage::Birthday;
+        break;
+      case HjQuickInfoPage::Birthday:
+        hjQuickInfoPage = HjQuickInfoPage::Timer;
+        hjQuickInfoTimerMinutes = constrain(timerMinutes, 1U, 10080U);
+        break;
+      case HjQuickInfoPage::Timer:
+        hjQuickInfoPage = HjQuickInfoPage::Power;
+        break;
+    }
+    hjQuickInfoLastTapMs = now;
+    hjStartupCountdownActive = false;
+    oledDirty = true;
+    return true;
+  }
+
+  if (!wasVisible) return false;
 
   if (q[IN_B] && !latched[IN_B]) {
-    if (hjQuickInfoPage != HjQuickInfoPage::Hidden) {
-      hjQuickInfoPage = HjQuickInfoPage::Hidden;
-      oledDirty = true;
+    hjQuickInfoPage = HjQuickInfoPage::Hidden;
+    hjScreensaverTouch();
+    oledDirty = true;
+  } else if (hjQuickInfoPage == HjQuickInfoPage::Timer) {
+    int delta = 0;
+    if (q[IN_UP] && !latched[IN_UP]) delta += 1;
+    if (q[IN_DOWN] && !latched[IN_DOWN]) delta -= 1;
+    if (q[IN_RIGHT] && !latched[IN_RIGHT]) delta += 5;
+    if (q[IN_LEFT] && !latched[IN_LEFT]) delta -= 5;
+
+    if (delta != 0) {
+      hjQuickInfoTimerMinutes = constrain((int)hjQuickInfoTimerMinutes + delta, 1, 10080);
+    } else if (q[IN_A] && !latched[IN_A]) {
+      const bool changed = hjQuickInfoTimerMinutes != timerMinutes;
+      timerEnabled = changed || !timerEnabled;
+      if (timerEnabled) {
+        timerMinutes = hjQuickInfoTimerMinutes;
+        timerStartedMs = now;
+        if (changed) persistSettings();
+      }
+    } else {
+      return true;
     }
-    return;
+    hjQuickInfoLastTapMs = now;
+    oledDirty = true;
   }
 
-  if (!q[IN_START] || latched[IN_START] || hjSleepActive) return;
-  switch (hjQuickInfoPage) {
-    case HjQuickInfoPage::Hidden:
-    case HjQuickInfoPage::Power:
-      hjQuickInfoPage = HjQuickInfoPage::Clock;
-      break;
-    case HjQuickInfoPage::Clock:
-      hjQuickInfoPage = HjQuickInfoPage::Timer;
-      break;
-    case HjQuickInfoPage::Timer:
-      hjQuickInfoPage = HjQuickInfoPage::Power;
-      break;
-  }
-  hjQuickInfoLastTapMs = now;
-  hjStartupCountdownActive = false;
-  oledDirty = true;
+  // While visible, directions and A/B belong to quick info.
+  return true;
 }
 
 // Shoulder keys use the same qualified press edges as A/B, in every mode.
@@ -4084,6 +4143,12 @@ static void serviceInputs() {
     return;
   }
 
+  if (!hjArcadeActive() && uiScreen != UI_BLOOMPETZ && uiScreen != UI_DND && hjServiceQuickInfo(q)) {
+    if (q[IN_B]) bHomeSent = true;
+    for (uint8_t i=0;i<INPUT_COUNT;++i) latched[i]=q[i];
+    return;
+  }
+
   if (!hjArcadeActive() && !hjScreensaverActive && uiScreen == UI_GAMES &&
       q[IN_A] && !latched[IN_A]) {
     hjArcadeEnter();
@@ -4115,8 +4180,6 @@ static void serviceInputs() {
     return;
   }
 
-
-  if (uiScreen != UI_BLOOMPETZ && uiScreen != UI_DND) hjServiceQuickInfo(q);
 
   if (inputMode == "JAR" && !hjScreensaverActive && uiScreen == UI_INFO) {
     bool next = (q[IN_RIGHT] && !latched[IN_RIGHT]) ||
